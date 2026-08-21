@@ -1,3 +1,197 @@
+<!--
+RMIT University Vietnam
+Course: COSC2767|COSC2805 Systems Deployment and Operations
+Semester: 2026B
+Assessment: Assignment 2
+Author: YOUR TEAM
+ID: YOUR STUDENT IDS
+Created date: 21/08/2026
+Last modified: 21/08/2026
+Acknowledgement: Supplied RMIT Store repository, RMIT assignment brief, and official AWS, Docker, Jenkins, Ansible, Prometheus, Grafana, Django, Vue, and Playwright documentation; AI-assisted drafting with OpenAI Codex.
+-->
+
+# RMIT Store DevOps Pipeline
+
+This repository is the Assignment 2 implementation for the RMIT Store. It adds automated tests, Docker images, Jenkins CI/CD, Docker Swarm orchestration, Ansible configuration, CloudFormation AWS infrastructure, shared S3 media, RDS PostgreSQL, monitoring, alerting, blue-green production deployment, and rollback tooling to the supplied Django/Vue application.
+
+## Team And Submission Details
+
+| Item | Value to complete before submission |
+|---|---|
+| Group | `YOUR TEAM` |
+| Members and IDs | `YOUR STUDENT IDS` |
+| Project Manager | `REPLACE_PROJECT_MANAGER` |
+| Technical Lead | `REPLACE_TECHNICAL_LEAD` |
+| Assigned private repository | `REPLACE_ASSIGNED_PRIVATE_REPOSITORY_URL` |
+| Unlisted demonstration | `REPLACE_UNLISTED_YOUTUBE_URL` |
+
+Do not put a personal public repository URL here. Replace the placeholders only with the team's real assigned/private details.
+
+## Start Here
+
+1. Read `summary.md` for the assignment requirements and design context.
+2. Read `my_instructions.md` for the full local-to-submission runbook.
+3. Read `online.md` before making any GitHub, AWS, Jenkins, DNS, email, or YouTube change.
+4. Run the frontend and backend tests locally.
+5. Run the local Docker Compose environment.
+6. Validate CloudFormation and Ansible before provisioning AWS.
+7. Complete real cloud setup, execute the pipeline, and capture evidence.
+
+Local quick start:
+
+```bash
+docker compose up -d db
+docker compose run --rm --entrypoint python server manage.py migrate --noinput
+docker compose up -d server client
+```
+
+Open `http://localhost:8080`. See `my_instructions.md` for seeding, test, cleanup, deployment, and troubleshooting commands.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    GH[Assigned private GitHub] -->|webhook| J[Jenkins]
+    J -->|test/build/scan| ECR[Amazon ECR]
+    J -->|deploy and verify| STG[Staging Docker Swarm]
+    STG -->|gate passed| PROD[Production blue/green Swarm]
+    USERS[Users] --> ALB[Application Load Balancer]
+    ALB --> PROD
+    STG --> SRDS[(Staging PostgreSQL RDS)]
+    PROD --> PRDS[(Production PostgreSQL RDS)]
+    STG --> S3[(S3 product media)]
+    PROD --> S3
+    PROD --> PROM[Prometheus]
+    PROM --> GRAF[Grafana]
+    PROM --> ALERT[Alertmanager email]
+```
+
+The Vue image is built once and configured at container startup. The Django image runs under Gunicorn as a non-root user. Migrations are an explicit one-shot release task. Staging must pass smoke and Playwright checks before production. Production deploys the inactive blue/green slot, verifies its exact commit, switches the ALB, and restores the previous target if post-cutover verification fails.
+
+## Folder Structure And Meaning
+
+```text
+.
+├── Jenkinsfile                     # Declarative CI/CD pipeline and notifications
+├── README.md                       # Repository map, quick start, and upstream app guide
+├── summary.md                      # Plain-language assignment requirements and design
+├── my_instructions.md              # Full step-by-step implementation/run/submission guide
+├── online.md                       # Actions that change remote/cloud/online systems
+├── docker-compose.yml              # Local frontend/backend/PostgreSQL environment
+├── ansible/
+│   ├── ansible.cfg                 # Ansible defaults for this project
+│   ├── inventory/hosts.yml         # Placeholder EC2 inventory reached through SSM
+│   ├── playbooks/                  # Docker, Swarm, Jenkins, and complete site plays
+│   └── roles/                      # Reusable Docker, Swarm manager/worker, Jenkins tasks
+├── ci/
+│   ├── docker-compose.test.yml     # Disposable PostgreSQL used by Jenkins tests
+│   ├── run-django-tests.py         # Django-to-JUnit command adapter
+│   ├── deploy-production.sh        # Blue-green release transaction and rollback trap
+│   └── e2e/                        # Playwright config, Web UI tests, and runner
+├── client/
+│   ├── Dockerfile                  # Multi-stage Vue build and nginx runtime image
+│   ├── nginx.conf                  # SPA serving plus backend proxy rules
+│   ├── docker-entrypoint.d/        # Runtime config.js generation
+│   ├── src/                        # Supplied Vue application and cart unit tests
+│   ├── public/                     # Runtime config template and static assets
+│   └── package*.json               # Deterministic npm dependencies and scripts
+├── deploy/
+│   ├── staging-stack.yml           # Staging Swarm application services
+│   ├── production-stack.yml        # Replicated blue/green production services
+│   ├── .env.staging.example        # Non-secret staging variable placeholders
+│   └── .env.production.example     # Non-secret production variable placeholders
+├── docs/
+│   ├── Document-source.md           # Required report structure and writing template
+│   └── evidence/                    # Redacted screenshots and evidence notes
+├── infrastructure/
+│   └── cloudformation.yml          # VPC, EC2, ALB, RDS, S3, ECR, IAM, secrets, alarms
+├── monitoring/
+│   ├── docker-stack.yml            # Prometheus, Grafana, Alertmanager, exporters
+│   ├── prometheus/                 # Scrape configuration and alert rules
+│   ├── alertmanager/               # Email notification template and renderer
+│   └── grafana/                    # Provisioned datasource and operations dashboard
+├── scripts/
+│   ├── prepare-swarm.sh            # Creates versioned configs, secrets, overlay network
+│   ├── ecr-login.sh                # Instance-role-compatible ECR authentication
+│   ├── run-migrations.sh           # One-shot schema migration container
+│   ├── deploy-stack.sh             # Deploys and waits for healthy Swarm replicas
+│   ├── smoke-check.sh              # Health/readiness/frontend/exact-version gate
+│   ├── production-target.sh        # Registers targets and switches the ALB listener
+│   └── rollback.sh                 # Swarm service or ALB traffic rollback
+├── server/
+│   ├── Dockerfile                  # Non-root Django/Gunicorn image
+│   ├── docker-entrypoint.sh        # Static collection and runtime command
+│   ├── apps/                       # Django apps, tests, readiness, and /metrics
+│   ├── config/settings/test.py     # PostgreSQL CI test settings
+│   ├── requirements.txt            # Backend runtime dependencies
+│   └── manage.py                   # Django management entry point
+└── screenshots/                    # Supplied application screenshots
+```
+
+### Folder Responsibilities
+
+| Path | Operational responsibility |
+|---|---|
+| `client/` | Builds one immutable static frontend artifact and serves it through nginx |
+| `server/` | Provides REST API, business rules, health/readiness/version/metrics, and tests |
+| `ci/` | Supplies test services, JUnit integration, browser tests, and release orchestration |
+| `deploy/` | Describes desired application state in each Docker Swarm environment |
+| `docs/` | Provides the final report source/template and evidence workspace |
+| `scripts/` | Makes migration, deployment, verification, traffic switching, and rollback repeatable |
+| `infrastructure/` | Creates AWS resources and security boundaries from code |
+| `ansible/` | Makes EC2 host packages and Swarm/Jenkins configuration repeatable |
+| `monitoring/` | Collects metrics, visualizes health/capacity, and routes alerts |
+
+## Requirement Coverage
+
+| Assignment requirement | Primary evidence in source |
+|---|---|
+| AWS integration and IaC | `infrastructure/cloudformation.yml` |
+| Frontend/backend containers | `client/Dockerfile`, `server/Dockerfile` |
+| Automatic CI/CD | `Jenkinsfile` |
+| Unit/integration/Web UI tests | `*.test.js`, Django `tests.py`, `ci/e2e/` |
+| Jenkins automation | `Jenkinsfile`, `ci/` |
+| Ansible configuration | `ansible/` |
+| Failure email | Jenkins `post` blocks and `monitoring/alertmanager/` |
+| Docker Swarm orchestration | `deploy/`, `scripts/deploy-stack.sh` |
+| Monitoring | `/metrics`, `monitoring/`, CloudWatch/SNS resources |
+| Blue-green and rollback | `ci/deploy-production.sh`, target/rollback scripts, ALB target groups |
+
+## Verification Commands
+
+```bash
+cd client && npm ci && npm test && npm run build
+cd ../server && python manage.py test --settings=config.settings.test
+cd .. && bash -n scripts/*.sh ci/*.sh ci/e2e/*.sh
+```
+
+The full backend suite requires a valid PostgreSQL `TEST_DATABASE_URL`. Docker, AWS, Ansible, Jenkins, Swarm, ALB, email, and browser deployment behavior must be verified in the team's environment; local static validation is not proof of a live deployment.
+
+## Security And Release Rules
+
+- Never commit `.env` files, AWS access keys, database URLs, private keys, tokens, SMTP passwords, or Jenkins agent secrets.
+- Use EC2 instance roles and generated/versioned Docker secrets.
+- Tag releases with immutable full Git commits; do not deploy mutable `latest` tags.
+- Build images once and promote the exact same references.
+- Run one migration task before application rollout; never migrate independently in every replica.
+- Use backward-compatible expand-and-contract schema changes because code rollback does not reverse a database schema.
+- Keep product media in S3 when more than one backend replica runs.
+- Require staging smoke/Web UI gates before production.
+- Keep the old production slot available until the new release observation period passes.
+
+## Documentation Map
+
+- `summary.md`: what needs to be done and why.
+- `my_instructions.md`: exact end-to-end procedure.
+- `online.md`: remote changes deliberately left for the team.
+- The remainder of this README: supplied application architecture, environment variables, manual deployment plans, API details, seed data, and acceptance journeys.
+
+---
+
+## Supplied Application Documentation
+
+The content below is the original application guide and remains the authoritative reference for application behavior, environment variables, seed commands, API endpoints, and acceptance journeys.
+
 <p align="center">
     <img src="https://i.imgur.com/Om7ww0e.png" width=900>
 </p>

@@ -1,3 +1,13 @@
+# RMIT University Vietnam
+# Course: COSC2767|COSC2805 Systems Deployment and Operations
+# Semester: 2026B
+# Assessment: Assignment 2
+# Author: YOUR TEAM
+# ID: YOUR STUDENT IDS
+# Created date: 21/08/2026
+# Last modified: 21/08/2026
+# Acknowledgement: RMIT Store repository documentation, Django and Prometheus documentation; AI-assisted drafting with OpenAI Codex.
+
 """
 Root URL configuration.
 
@@ -6,6 +16,7 @@ Layout:
                   debugging a deployment without the SPA.
     /healthz/     Liveness probe   (deliberately outside /api/)
     /readyz/      Readiness probe  (deliberately outside /api/)
+    /metrics      Prometheus metrics (deliberately outside /api/)
     /api/         Everything the SPA talks to
     /api/docs/    Swagger UI
 
@@ -23,6 +34,7 @@ from drf_spectacular.views import (
     SpectacularSwaggerView,
 )
 
+from apps.core.observability import metrics_view
 from apps.core.views import HealthzView, ReadyzView
 
 urlpatterns = [
@@ -30,6 +42,7 @@ urlpatterns = [
     # --- probes ---
     path("healthz/", HealthzView.as_view(), name="healthz"),
     path("readyz/", ReadyzView.as_view(), name="readyz"),
+    path("metrics", metrics_view, name="metrics"),
     # --- api ---
     path("api/", include("apps.core.urls")),
     path("api/auth/", include("apps.accounts.urls_auth")),

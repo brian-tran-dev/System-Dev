@@ -1,11 +1,16 @@
+# RMIT University Vietnam
+# Course: COSC2767|COSC2805 Systems Deployment and Operations
+# Semester: 2026B
+# Assessment: Assignment 2
+# Author: YOUR TEAM
+# ID: YOUR STUDENT IDS
+# Created date: 21/08/2026
+# Last modified: 21/08/2026
+# Acknowledgement: RMIT Store repository documentation, Django and Prometheus documentation; AI-assisted drafting with OpenAI Codex.
+
 """Health probes, public runtime config, and the contact/newsletter endpoints."""
 
-import logging
-
 from django.conf import settings
-from django.core.files.storage import default_storage
-from django.db import connections
-from django.db.utils import OperationalError
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
 from rest_framework.generics import CreateAPIView
@@ -15,12 +20,11 @@ from rest_framework.views import APIView
 
 from apps.core.emails import send_templated_mail
 from apps.core.models import ContactMessage, NewsletterSubscriber
+from apps.core.observability import readiness_checks
 from apps.core.serializers import (
     ContactMessageSerializer,
     NewsletterSubscriberSerializer,
 )
-
-logger = logging.getLogger("apps.core.health")
 
 
 class HealthzView(APIView):
@@ -64,30 +68,19 @@ class ReadyzView(APIView):
 
     @extend_schema(tags=["infrastructure"], responses={200: dict, 503: dict})
     def get(self, request):
-        checks = {}
-        healthy = True
-
-        try:
-            with connections["default"].cursor() as cursor:
-                cursor.execute("SELECT 1")
-                cursor.fetchone()
-            checks["database"] = "ok"
-        except OperationalError as exc:
-            logger.error("Readiness check failed: database unreachable: %s", exc)
-            checks["database"] = "unavailable"
-            healthy = False
-
-        try:
-            default_storage.exists("__readyz_probe__")
-            checks["storage"] = "ok"
-        except Exception as exc:  # noqa: BLE001 - any storage error means not ready
-            logger.error("Readiness check failed: storage unreachable: %s", exc)
-            checks["storage"] = "unavailable"
-            healthy = False
+        readiness = readiness_checks()
+        checks = {
+            dependency: "ok" if available else "unavailable"
+            for dependency, available in readiness.items()
+        }
 
         return Response(
             checks,
-            status=status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
+            status=(
+                status.HTTP_200_OK
+                if all(readiness.values())
+                else status.HTTP_503_SERVICE_UNAVAILABLE
+            ),
         )
 
 

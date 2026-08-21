@@ -1,0 +1,1112 @@
+# RMIT University Vietnam
+# Course: COSC2767|COSC2805 Systems Deployment and Operations
+# Semester: 2026B
+# Assessment: Assignment 2
+# Author: YOUR TEAM
+# ID: YOUR STUDENT IDS
+# Created date: 21/08/2026
+# Last modified: 21/08/2026
+# Acknowledgement: Official AWS, Ansible, Docker, and Jenkins documentation; AI-assisted drafting with OpenAI Codex.
+
+AWSTemplateFormatVersion: "2010-09-09"
+Description: RMIT Store network, compute, load balancing, data, registry, secrets, IAM, and alerting infrastructure.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: rmit-store
+    AllowedPattern: "^[a-z][a-z0-9-]{2,24}$"
+    Description: Lowercase name used in resource tags and generated names.
+  VpcCidr:
+    Type: String
+    Default: 10.20.0.0/16
+  PublicSubnet1Cidr:
+    Type: String
+    Default: 10.20.0.0/24
+  PublicSubnet2Cidr:
+    Type: String
+    Default: 10.20.1.0/24
+  PrivateSubnet1Cidr:
+    Type: String
+    Default: 10.20.10.0/24
+  PrivateSubnet2Cidr:
+    Type: String
+    Default: 10.20.11.0/24
+  ApplicationIngressCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: CIDR allowed to access the staging and production HTTP listeners.
+  JenkinsIngressCidr:
+    Type: String
+    Default: 127.0.0.1/32
+    Description: Trusted administrator CIDR allowed to access Jenkins on port 8080; replace before deployment.
+  BlueApplicationPort:
+    Type: Number
+    Default: 8080
+    MinValue: 1024
+    MaxValue: 65535
+    Description: Swarm published port used by each environment's blue deployment slot.
+  GreenApplicationPort:
+    Type: Number
+    Default: 8081
+    MinValue: 1024
+    MaxValue: 65535
+    Description: Swarm published port used by each environment's green deployment slot.
+  EnableNatGateway:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Provides required egress for private-host configuration and image pulls; disable only when alternate egress is available.
+  UbuntuAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Existing EC2 key pair used by SSH tunneled through Systems Manager; SSH is not exposed publicly.
+  JenkinsInstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.micro, t3.small, t3.medium]
+  ManagerInstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t3.medium]
+  WorkerInstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t3.medium]
+  ProductionWorkerCount:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 3
+    Description: Number of production worker instances; Ansible joins them to the swarm after launch.
+  DatabaseInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedValues: [db.t4g.micro, db.t4g.small, db.t3.micro, db.t3.small]
+  DatabaseName:
+    Type: String
+    Default: rmitstore
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]{0,62}$"
+    Description: Production database name.
+  StagingDatabaseName:
+    Type: String
+    Default: rmitstore_staging
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]{0,62}$"
+  DatabaseMasterUsername:
+    Type: String
+    Default: rmitadmin
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]{0,62}$"
+  DatabaseMultiAz:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enable for production resilience; disabled by default to limit assignment cost.
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Optional email address for SNS alarm notifications; confirmation is required.
+
+Conditions:
+  UseNatGateway: !Equals [!Ref EnableNatGateway, "true"]
+  UseMultiAzDatabase: !Equals [!Ref DatabaseMultiAz, "true"]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-igw
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref Vpc
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Ref PublicSubnet1Cidr
+      MapPublicIpOnLaunch: true
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-public-a
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Ref PublicSubnet2Cidr
+      MapPublicIpOnLaunch: true
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-public-b
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Ref PrivateSubnet1Cidr
+      MapPublicIpOnLaunch: false
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-private-a
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Ref PrivateSubnet2Cidr
+      MapPublicIpOnLaunch: false
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-private-b
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-public-routes
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet1
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet2
+
+  NatElasticIp:
+    Type: AWS::EC2::EIP
+    Condition: UseNatGateway
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Condition: UseNatGateway
+    Properties:
+      AllocationId: !GetAtt NatElasticIp.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-nat
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-private-routes
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Condition: UseNatGateway
+    Properties:
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnet1
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnet2
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      RouteTableIds: [!Ref PrivateRouteTable]
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      VpcId: !Ref Vpc
+
+  StagingAlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public HTTP access to the staging load balancer
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref ApplicationIngressCidr
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-staging-alb-sg
+
+  ProductionAlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public HTTP access to the production load balancer
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref ApplicationIngressCidr
+        - IpProtocol: tcp
+          FromPort: !Ref BlueApplicationPort
+          ToPort: !Ref GreenApplicationPort
+          CidrIp: !Ref ApplicationIngressCidr
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-production-alb-sg
+
+  JenkinsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Restricted Jenkins web access; administration uses SSM
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: !Ref JenkinsIngressCidr
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-jenkins-sg
+
+  SwarmSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Docker Swarm application and cluster traffic
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !Ref BlueApplicationPort
+          ToPort: !Ref BlueApplicationPort
+          SourceSecurityGroupId: !Ref StagingAlbSecurityGroup
+        - IpProtocol: tcp
+          FromPort: !Ref GreenApplicationPort
+          ToPort: !Ref GreenApplicationPort
+          SourceSecurityGroupId: !Ref StagingAlbSecurityGroup
+        - IpProtocol: tcp
+          FromPort: !Ref BlueApplicationPort
+          ToPort: !Ref BlueApplicationPort
+          SourceSecurityGroupId: !Ref ProductionAlbSecurityGroup
+        - IpProtocol: tcp
+          FromPort: !Ref GreenApplicationPort
+          ToPort: !Ref GreenApplicationPort
+          SourceSecurityGroupId: !Ref ProductionAlbSecurityGroup
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-swarm-sg
+
+  SwarmManagerIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SwarmSecurityGroup
+      IpProtocol: tcp
+      FromPort: 2377
+      ToPort: 2377
+      SourceSecurityGroupId: !Ref SwarmSecurityGroup
+
+  SwarmNodeTcpIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SwarmSecurityGroup
+      IpProtocol: tcp
+      FromPort: 7946
+      ToPort: 7946
+      SourceSecurityGroupId: !Ref SwarmSecurityGroup
+
+  SwarmNodeUdpIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SwarmSecurityGroup
+      IpProtocol: udp
+      FromPort: 7946
+      ToPort: 7946
+      SourceSecurityGroupId: !Ref SwarmSecurityGroup
+
+  SwarmOverlayIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SwarmSecurityGroup
+      IpProtocol: udp
+      FromPort: 4789
+      ToPort: 4789
+      SourceSecurityGroupId: !Ref SwarmSecurityGroup
+
+  JenkinsAgentIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      Description: Allow private Swarm managers to connect as outbound Jenkins agents
+      GroupId: !Ref JenkinsSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !Ref SwarmSecurityGroup
+
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PostgreSQL access from application swarm nodes only
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref SwarmSecurityGroup
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-database-sg
+
+  FrontendRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      EmptyOnDelete: false
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Retain 20 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":20},"action":{"type":"expire"}}]}'
+      RepositoryName: !Sub ${ProjectName}-frontend
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  BackendRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      EmptyOnDelete: false
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Retain 20 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":20},"action":{"type":"expire"}}]}'
+      RepositoryName: !Sub ${ProjectName}-backend
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: RemoveOldNoncurrentVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  MediaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref MediaBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt MediaBucket.Arn
+              - !Sub ${MediaBucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  ApplicationSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Generated application secret placeholder for RMIT Store
+      GenerateSecretString:
+        SecretStringTemplate: '{"purpose":"django-secret-key"}'
+        GenerateStringKey: secret_key
+        PasswordLength: 50
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  DatabaseSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private database subnets for RMIT Store
+      SubnetIds: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-database-subnets
+
+  StagingDatabase:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      AllocatedStorage: 20
+      AutoMinorVersionUpgrade: true
+      BackupRetentionPeriod: 1
+      CopyTagsToSnapshot: true
+      DBInstanceClass: !Ref DatabaseInstanceClass
+      DBName: !Ref StagingDatabaseName
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      DeletionProtection: false
+      Engine: postgres
+      ManageMasterUserPassword: true
+      MasterUsername: !Ref DatabaseMasterUsername
+      MaxAllocatedStorage: 50
+      MultiAZ: false
+      PubliclyAccessible: false
+      StorageEncrypted: true
+      StorageType: gp3
+      VPCSecurityGroups: [!Ref DatabaseSecurityGroup]
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-staging-postgres
+        - Key: Environment
+          Value: staging
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      AllocatedStorage: 20
+      AutoMinorVersionUpgrade: true
+      BackupRetentionPeriod: 7
+      CopyTagsToSnapshot: true
+      DBInstanceClass: !Ref DatabaseInstanceClass
+      DBName: !Ref DatabaseName
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      DeletionProtection: false
+      Engine: postgres
+      ManageMasterUserPassword: true
+      MasterUsername: !Ref DatabaseMasterUsername
+      MaxAllocatedStorage: 100
+      MultiAZ: !If [UseMultiAzDatabase, true, false]
+      PubliclyAccessible: false
+      StorageEncrypted: true
+      StorageType: gp3
+      VPCSecurityGroups: [!Ref DatabaseSecurityGroup]
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-postgres
+
+  JenkinsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: PushApplicationImages
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RegistryLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PushImages
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:CompleteLayerUpload
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource:
+                  - !GetAtt FrontendRepository.Arn
+                  - !GetAtt BackendRepository.Arn
+        - PolicyName: DeployToSwarmManagers
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RunDeploymentCommand
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${StagingManager}
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${ProductionManager}
+              - Sid: ReadDeploymentCommand
+                Effect: Allow
+                Action:
+                  - ssm:GetCommandInvocation
+                  - ssm:ListCommandInvocations
+                  - ssm:ListCommands
+                Resource: "*"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  JenkinsInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref JenkinsRole]
+
+  SwarmRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: PullApplicationImages
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RegistryLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PullImages
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource:
+                  - !GetAtt FrontendRepository.Arn
+                  - !GetAtt BackendRepository.Arn
+        - PolicyName: ReadApplicationSecrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref ApplicationSecret
+                  - !GetAtt StagingDatabase.MasterUserSecret.SecretArn
+                  - !GetAtt Database.MasterUserSecret.SecretArn
+        - PolicyName: AccessApplicationMedia
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt MediaBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:DeleteObject
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub ${MediaBucket.Arn}/*
+        - PolicyName: SwitchProductionTraffic
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - elasticloadbalancing:DescribeListeners
+                  - elasticloadbalancing:DescribeTargetHealth
+                  - elasticloadbalancing:ModifyListener
+                  - elasticloadbalancing:RegisterTargets
+                Resource: "*"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  SwarmInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref SwarmRole]
+
+  JenkinsHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      IamInstanceProfile:
+        Name: !Ref JenkinsInstanceProfile
+      ImageId: !Ref UbuntuAmiId
+      InstanceType: !Ref JenkinsInstanceType
+      KeyName: !Ref KeyPairName
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+      SecurityGroupIds: [!Ref JenkinsSecurityGroup]
+      SubnetId: !Ref PublicSubnet1
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            DeleteOnTermination: true
+            Encrypted: true
+            VolumeSize: 20
+            VolumeType: gp3
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-jenkins
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Role
+          Value: jenkins
+
+  StagingManager:
+    Type: AWS::EC2::Instance
+    Properties:
+      IamInstanceProfile:
+        Name: !Ref SwarmInstanceProfile
+      ImageId: !Ref UbuntuAmiId
+      InstanceType: !Ref ManagerInstanceType
+      KeyName: !Ref KeyPairName
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+      SecurityGroupIds: [!Ref SwarmSecurityGroup]
+      SubnetId: !Ref PrivateSubnet1
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            DeleteOnTermination: true
+            Encrypted: true
+            VolumeSize: 16
+            VolumeType: gp3
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-staging-manager
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Role
+          Value: staging-manager
+
+  ProductionManager:
+    Type: AWS::EC2::Instance
+    Properties:
+      IamInstanceProfile:
+        Name: !Ref SwarmInstanceProfile
+      ImageId: !Ref UbuntuAmiId
+      InstanceType: !Ref ManagerInstanceType
+      KeyName: !Ref KeyPairName
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+      SecurityGroupIds: [!Ref SwarmSecurityGroup]
+      SubnetId: !Ref PrivateSubnet2
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            DeleteOnTermination: true
+            Encrypted: true
+            VolumeSize: 16
+            VolumeType: gp3
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-production-manager
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Role
+          Value: production-manager
+
+  ProductionWorkerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              DeleteOnTermination: true
+              Encrypted: true
+              VolumeSize: 16
+              VolumeType: gp3
+        IamInstanceProfile:
+          Arn: !GetAtt SwarmInstanceProfile.Arn
+        ImageId: !Ref UbuntuAmiId
+        InstanceType: !Ref WorkerInstanceType
+        KeyName: !Ref KeyPairName
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+        SecurityGroupIds: [!Ref SwarmSecurityGroup]
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub ${ProjectName}-production-worker
+              - Key: Project
+                Value: !Ref ProjectName
+              - Key: Role
+                Value: production-worker
+
+  ProductionWorkerGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: ProductionListener
+    Properties:
+      DesiredCapacity: !Ref ProductionWorkerCount
+      HealthCheckType: EC2
+      LaunchTemplate:
+        LaunchTemplateId: !Ref ProductionWorkerLaunchTemplate
+        Version: !GetAtt ProductionWorkerLaunchTemplate.LatestVersionNumber
+      MaxSize: "3"
+      MinSize: "1"
+      # Register replacement workers with both slots; only the active listener
+      # receives user traffic, while the inactive port remains a validation path.
+      TargetGroupARNs:
+        - !Ref ProductionBlueTargetGroup
+        - !Ref ProductionGreenTargetGroup
+      VPCZoneIdentifier: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+          PropagateAtLaunch: true
+
+  StagingLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+      SecurityGroups: [!Ref StagingAlbSecurityGroup]
+      Subnets: [!Ref PublicSubnet1, !Ref PublicSubnet2]
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-staging-alb
+
+  StagingBlueTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      HealthCheckEnabled: true
+      HealthCheckPath: /healthz/
+      Matcher:
+        HttpCode: "200"
+      Port: !Ref BlueApplicationPort
+      Protocol: HTTP
+      TargetType: instance
+      Targets:
+        - Id: !Ref StagingManager
+          Port: !Ref BlueApplicationPort
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Slot
+          Value: blue
+        - Key: Environment
+          Value: staging
+
+  StagingGreenTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      HealthCheckEnabled: true
+      HealthCheckPath: /healthz/
+      Matcher:
+        HttpCode: "200"
+      Port: !Ref GreenApplicationPort
+      Protocol: HTTP
+      TargetType: instance
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Slot
+          Value: green
+        - Key: Environment
+          Value: staging
+
+  StagingListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref StagingBlueTargetGroup
+      LoadBalancerArn: !Ref StagingLoadBalancer
+      Port: 80
+      Protocol: HTTP
+
+  ProductionLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+      SecurityGroups: [!Ref ProductionAlbSecurityGroup]
+      Subnets: [!Ref PublicSubnet1, !Ref PublicSubnet2]
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-production-alb
+
+  ProductionBlueTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      HealthCheckEnabled: true
+      HealthCheckPath: /healthz/
+      Matcher:
+        HttpCode: "200"
+      Port: !Ref BlueApplicationPort
+      Protocol: HTTP
+      TargetType: instance
+      Targets:
+        - Id: !Ref ProductionManager
+          Port: !Ref BlueApplicationPort
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Slot
+          Value: blue
+        - Key: Environment
+          Value: production
+
+  ProductionGreenTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      HealthCheckEnabled: true
+      HealthCheckPath: /healthz/
+      Matcher:
+        HttpCode: "200"
+      Port: !Ref GreenApplicationPort
+      Protocol: HTTP
+      TargetType: instance
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Slot
+          Value: green
+        - Key: Environment
+          Value: production
+
+  ProductionListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ProductionBlueTargetGroup
+      LoadBalancerArn: !Ref ProductionLoadBalancer
+      Port: 80
+      Protocol: HTTP
+
+  ProductionBlueValidationListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ProductionBlueTargetGroup
+      LoadBalancerArn: !Ref ProductionLoadBalancer
+      Port: !Ref BlueApplicationPort
+      Protocol: HTTP
+
+  ProductionGreenValidationListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ProductionGreenTargetGroup
+      LoadBalancerArn: !Ref ProductionLoadBalancer
+      Port: !Ref GreenApplicationPort
+      Protocol: HTTP
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: !Sub ${ProjectName} infrastructure alarms
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      Endpoint: !Ref AlarmEmail
+      Protocol: email
+      TopicArn: !Ref AlarmTopic
+
+  JenkinsCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmActions: [!Ref AlarmTopic]
+      AlarmDescription: Jenkins CPU is above 80 percent for 15 minutes
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref JenkinsHost
+      EvaluationPeriods: 3
+      MetricName: CPUUtilization
+      Namespace: AWS/EC2
+      Period: 300
+      Statistic: Average
+      Threshold: 80
+      TreatMissingData: notBreaching
+
+  StagingTargetErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmActions: [!Ref AlarmTopic]
+      AlarmDescription: Staging targets returned at least five HTTP 5xx responses in five minutes
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !GetAtt StagingLoadBalancer.LoadBalancerFullName
+      EvaluationPeriods: 1
+      MetricName: HTTPCode_Target_5XX_Count
+      Namespace: AWS/ApplicationELB
+      Period: 300
+      Statistic: Sum
+      Threshold: 5
+      TreatMissingData: notBreaching
+
+  ProductionTargetErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmActions: [!Ref AlarmTopic]
+      AlarmDescription: Production targets returned at least five HTTP 5xx responses in five minutes
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !GetAtt ProductionLoadBalancer.LoadBalancerFullName
+      EvaluationPeriods: 1
+      MetricName: HTTPCode_Target_5XX_Count
+      Namespace: AWS/ApplicationELB
+      Period: 300
+      Statistic: Sum
+      Threshold: 5
+      TreatMissingData: notBreaching
+
+  DatabaseCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmActions: [!Ref AlarmTopic]
+      AlarmDescription: Database CPU is above 80 percent for 15 minutes
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref Database
+      EvaluationPeriods: 3
+      MetricName: CPUUtilization
+      Namespace: AWS/RDS
+      Period: 300
+      Statistic: Average
+      Threshold: 80
+      TreatMissingData: notBreaching
+
+  DatabaseFreeStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmActions: [!Ref AlarmTopic]
+      AlarmDescription: Database free storage is below 2 GiB
+      ComparisonOperator: LessThanThreshold
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref Database
+      EvaluationPeriods: 1
+      MetricName: FreeStorageSpace
+      Namespace: AWS/RDS
+      Period: 300
+      Statistic: Average
+      Threshold: 2147483648
+      TreatMissingData: notBreaching
+
+Outputs:
+  VpcId:
+    Value: !Ref Vpc
+  JenkinsInstanceId:
+    Value: !Ref JenkinsHost
+  JenkinsPublicAddress:
+    Value: !Sub http://${JenkinsHost.PublicDnsName}:8080
+  StagingManagerInstanceId:
+    Value: !Ref StagingManager
+  ProductionManagerInstanceId:
+    Value: !Ref ProductionManager
+  ProductionWorkerAutoScalingGroup:
+    Value: !Ref ProductionWorkerGroup
+  StagingLoadBalancerUrl:
+    Value: !Sub http://${StagingLoadBalancer.DNSName}
+  ProductionLoadBalancerUrl:
+    Value: !Sub http://${ProductionLoadBalancer.DNSName}
+  ProductionBlueValidationUrl:
+    Value: !Sub http://${ProductionLoadBalancer.DNSName}:${BlueApplicationPort}
+  ProductionGreenValidationUrl:
+    Value: !Sub http://${ProductionLoadBalancer.DNSName}:${GreenApplicationPort}
+  ProductionListenerArn:
+    Value: !Ref ProductionListener
+  StagingBlueTargetGroupArn:
+    Value: !Ref StagingBlueTargetGroup
+  StagingGreenTargetGroupArn:
+    Value: !Ref StagingGreenTargetGroup
+  ProductionBlueTargetGroupArn:
+    Value: !Ref ProductionBlueTargetGroup
+  ProductionGreenTargetGroupArn:
+    Value: !Ref ProductionGreenTargetGroup
+  DatabaseEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+  DatabasePort:
+    Value: !GetAtt Database.Endpoint.Port
+  DatabaseSecretArn:
+    Value: !GetAtt Database.MasterUserSecret.SecretArn
+  StagingDatabaseEndpoint:
+    Value: !GetAtt StagingDatabase.Endpoint.Address
+  StagingDatabasePort:
+    Value: !GetAtt StagingDatabase.Endpoint.Port
+  StagingDatabaseSecretArn:
+    Value: !GetAtt StagingDatabase.MasterUserSecret.SecretArn
+  ApplicationSecretArn:
+    Value: !Ref ApplicationSecret
+  MediaBucketName:
+    Value: !Ref MediaBucket
+  FrontendRepositoryUri:
+    Value: !GetAtt FrontendRepository.RepositoryUri
+  BackendRepositoryUri:
+    Value: !GetAtt BackendRepository.RepositoryUri
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic

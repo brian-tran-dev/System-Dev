@@ -1,0 +1,32 @@
+# RMIT University Vietnam
+# Course: COSC2767|COSC2805 Systems Deployment and Operations
+# Semester: 2026B
+# Assessment: Assignment 2
+# Author: YOUR TEAM
+# ID: YOUR STUDENT IDS
+# Created date: 21/08/2026
+# Last modified: 21/08/2026
+# Acknowledgement: Official AWS, Ansible, Docker, and Jenkins documentation; AI-assisted drafting with OpenAI Codex.
+
+- name: Initialize the staging Docker Swarm
+  hosts: staging_managers
+  become: true
+  roles:
+    - swarm_manager
+
+- name: Initialize the production Docker Swarm
+  hosts: production_managers
+  become: true
+  roles:
+    - swarm_manager
+
+- name: Join production workers to the production swarm
+  hosts: production_workers
+  become: true
+  serial: 1
+  vars:
+    production_manager: "{{ groups['production_managers'][0] }}"
+    swarm_manager_host: "{{ hostvars[production_manager].swarm_advertise_addr }}"
+    swarm_worker_token: "{{ hostvars[production_manager].swarm_worker_token }}"
+  roles:
+    - swarm_worker

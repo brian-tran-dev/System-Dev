@@ -1,0 +1,104 @@
+# RMIT University Vietnam
+# Course: COSC2767|COSC2805 Systems Deployment and Operations
+# Semester: 2026B
+# Assessment: Assignment 2
+# Author: YOUR TEAM
+# ID: YOUR STUDENT IDS
+# Created date: 21/08/2026
+# Last modified: 21/08/2026
+# Acknowledgement: RMIT Store repository documentation and official tool documentation; AI-assisted drafting with OpenAI Codex.
+
+groups:
+  - name: rmit-store-application
+    rules:
+      - alert: RMITStoreBackendDown
+        expr: up{job="rmit-store-backend"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: backend
+        annotations:
+          summary: RMIT Store backend metrics endpoint is down
+          description: "Prometheus cannot scrape {{ $labels.instance }} for more than two minutes."
+
+      - alert: RMITStoreBackendUndiscovered
+        expr: absent(up{job="rmit-store-backend"})
+        for: 2m
+        labels:
+          severity: critical
+          service: backend
+        annotations:
+          summary: No RMIT Store backend targets were discovered
+          description: "Swarm DNS has returned no backend metrics targets for more than two minutes."
+
+      - alert: RMITStoreBackendNotReady
+        expr: rmit_store_ready == 0
+        for: 5m
+        labels:
+          severity: warning
+          service: backend
+        annotations:
+          summary: RMIT Store backend is not ready
+          description: "A backend instance has reported failed database or storage readiness for five minutes."
+
+      - alert: RMITStoreDependencyUnavailable
+        expr: rmit_store_dependency_ready == 0
+        for: 5m
+        labels:
+          severity: critical
+          service: backend
+        annotations:
+          summary: RMIT Store dependency is unavailable
+          description: "The {{ $labels.dependency }} dependency on {{ $labels.instance }} is unavailable."
+
+  - name: swarm-infrastructure
+    rules:
+      - alert: MonitoringExporterDown
+        expr: up{job=~"node-exporter|cadvisor"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          service: monitoring
+        annotations:
+          summary: Monitoring exporter is down
+          description: "The {{ $labels.job }} target {{ $labels.instance }} has been unreachable for five minutes."
+
+      - alert: HostHighCPUUsage
+        expr: 100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 85
+        for: 10m
+        labels:
+          severity: warning
+          service: host
+        annotations:
+          summary: Sustained high host CPU usage
+          description: "CPU usage on {{ $labels.instance }} has exceeded 85% for ten minutes."
+
+      - alert: HostHighMemoryUsage
+        expr: 100 * (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 90
+        for: 10m
+        labels:
+          severity: warning
+          service: host
+        annotations:
+          summary: Sustained high host memory usage
+          description: "Memory usage on {{ $labels.instance }} has exceeded 90% for ten minutes."
+
+      - alert: HostRootFilesystemLow
+        expr: 100 * node_filesystem_avail_bytes{mountpoint="/",fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes{mountpoint="/",fstype!~"tmpfs|overlay"} < 10
+        for: 15m
+        labels:
+          severity: critical
+          service: host
+        annotations:
+          summary: Host root filesystem is nearly full
+          description: "Less than 10% of the root filesystem remains available on {{ $labels.instance }}."
+
+      - alert: ContainerHighMemoryUsage
+        expr: (100 * container_memory_working_set_bytes{image!=""} / container_spec_memory_limit_bytes{image!=""} > 90) and container_spec_memory_limit_bytes{image!=""} > 0
+        for: 10m
+        labels:
+          severity: warning
+          service: docker
+        annotations:
+          summary: Container memory usage is near its limit
+          description: "Container {{ $labels.name }} on {{ $labels.instance }} has exceeded 90% of its memory limit."

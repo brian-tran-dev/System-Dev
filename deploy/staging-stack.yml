@@ -1,0 +1,142 @@
+# RMIT University Vietnam
+# Course: COSC2767|COSC2805 Systems Deployment and Operations
+# Semester: 2026B
+# Assessment: Assignment 2
+# Author: YOUR TEAM
+# ID: YOUR STUDENT IDS
+# Created date: 21/08/2026
+# Last modified: 21/08/2026
+# Acknowledgement: Official Docker and AWS documentation; AI-assisted drafting with OpenAI Codex.
+
+version: "3.8"
+
+services:
+  server:
+    image: "${BACKEND_IMAGE}"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        while IFS='=' read -r key value; do
+          case "$$key" in
+            ALLOWED_HOSTS|CLIENT_URL|CONN_MAX_AGE|CORS_ALLOWED_ORIGINS|CSRF_TRUSTED_ORIGINS|SECURE_SSL_REDIRECT|SECURE_HSTS_SECONDS|SESSION_COOKIE_SECURE|CSRF_COOKIE_SECURE|USE_S3|AWS_STORAGE_BUCKET_NAME|AWS_S3_REGION_NAME|AWS_S3_QUERYSTRING_AUTH|LOG_LEVEL|TIME_ZONE|EMAIL_BACKEND|EMAIL_HOST|EMAIL_PORT|EMAIL_HOST_USER|EMAIL_USE_TLS|DEFAULT_FROM_EMAIL|STORE_NOTIFICATION_EMAIL)
+              export "$$key=$$value"
+              ;;
+          esac
+        done < /run/configs/backend_env
+        export SECRET_KEY="$$(cat /run/secrets/django_secret_key)"
+        export DATABASE_URL="$$(cat /run/secrets/database_url)"
+        exec /app/docker-entrypoint.sh gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --access-logfile -
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings.prod
+      APP_VERSION: "${APP_VERSION}"
+      GIT_COMMIT: "${GIT_COMMIT}"
+      DEPLOYMENT_ENVIRONMENT: staging
+      DEPLOYMENT_SLOT: staging
+    configs:
+      - source: backend_env
+        target: /run/configs/backend_env
+        mode: 0444
+    secrets:
+      - source: django_secret_key
+        target: django_secret_key
+        mode: 0444
+      - source: database_url
+        target: database_url
+        mode: 0444
+    networks:
+      - app
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz/', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
+    stop_grace_period: 30s
+    deploy:
+      replicas: ${BACKEND_REPLICAS:-2}
+      endpoint_mode: vip
+      labels:
+        rmit-store.environment: staging
+        rmit-store.slot: staging
+      update_config:
+        parallelism: 1
+        delay: 10s
+        monitor: 30s
+        failure_action: rollback
+        max_failure_ratio: 0
+        order: start-first
+      rollback_config:
+        parallelism: 1
+        delay: 5s
+        monitor: 30s
+        failure_action: pause
+        max_failure_ratio: 0
+        order: stop-first
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+        window: 60s
+
+  client:
+    image: "${FRONTEND_IMAGE}"
+    environment:
+      API_BASE_URL: /api
+      STORE_NAME: RMIT Store Staging
+    ports:
+      - target: 80
+        published: ${FRONTEND_PORT:-8080}
+        protocol: tcp
+        mode: ingress
+    networks:
+      - app
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz/"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
+    stop_grace_period: 15s
+    deploy:
+      replicas: ${FRONTEND_REPLICAS:-2}
+      endpoint_mode: vip
+      labels:
+        rmit-store.environment: staging
+        rmit-store.slot: staging
+      update_config:
+        parallelism: 1
+        delay: 10s
+        monitor: 30s
+        failure_action: rollback
+        max_failure_ratio: 0
+        order: start-first
+      rollback_config:
+        parallelism: 1
+        delay: 5s
+        monitor: 30s
+        failure_action: pause
+        max_failure_ratio: 0
+        order: stop-first
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+        window: 60s
+
+networks:
+  app:
+    external: true
+    name: "${APP_NETWORK_NAME}"
+
+configs:
+  backend_env:
+    external: true
+    name: "${BACKEND_CONFIG_NAME}"
+
+secrets:
+  django_secret_key:
+    external: true
+    name: "${DJANGO_SECRET_NAME}"
+  database_url:
+    external: true
+    name: "${DATABASE_URL_SECRET_NAME}"

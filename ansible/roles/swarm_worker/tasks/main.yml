@@ -1,0 +1,26 @@
+# RMIT University Vietnam
+# Course: COSC2767|COSC2805 Systems Deployment and Operations
+# Semester: 2026B
+# Assessment: Assignment 2
+# Author: YOUR TEAM
+# ID: YOUR STUDENT IDS
+# Created date: 21/08/2026
+# Last modified: 21/08/2026
+# Acknowledgement: Official AWS, Ansible, Docker, and Jenkins documentation; AI-assisted drafting with OpenAI Codex.
+
+- name: Read the local Docker Swarm state
+  ansible.builtin.command: docker info --format '{{ "{{.Swarm.LocalNodeState}}" }}'
+  register: swarm_local_state
+  changed_when: false
+
+- name: Join the production Docker Swarm
+  ansible.builtin.command:
+    argv:
+      - docker
+      - swarm
+      - join
+      - --token
+      - "{{ swarm_worker_token }}"
+      - "{{ swarm_manager_host }}:2377"
+  no_log: true
+  when: swarm_local_state.stdout == "inactive"

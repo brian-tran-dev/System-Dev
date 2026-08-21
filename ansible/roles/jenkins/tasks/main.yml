@@ -1,0 +1,114 @@
+# RMIT University Vietnam
+# Course: COSC2767|COSC2805 Systems Deployment and Operations
+# Semester: 2026B
+# Assessment: Assignment 2
+# Author: YOUR TEAM
+# ID: YOUR STUDENT IDS
+# Created date: 21/08/2026
+# Last modified: 21/08/2026
+# Acknowledgement: Official AWS, Ansible, Docker, and Jenkins documentation; AI-assisted drafting with OpenAI Codex.
+
+- name: Install Jenkins runtime prerequisites
+  ansible.builtin.apt:
+    name:
+      - awscli
+      - fontconfig
+      - git
+      - jq
+      - nodejs
+      - npm
+      - openjdk-21-jre
+      - unzip
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create the APT keyring directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the Jenkins repository signing key
+  ansible.builtin.get_url:
+    url: https://pkg.jenkins.io/debian-stable/jenkins.io-2023.key
+    dest: /etc/apt/keyrings/jenkins-keyring.asc
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Configure the Jenkins APT repository
+  ansible.builtin.apt_repository:
+    repo: deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc] https://pkg.jenkins.io/debian-stable binary/
+    filename: jenkins
+    state: present
+    update_cache: true
+
+- name: Install Jenkins
+  ansible.builtin.apt:
+    name: jenkins
+    state: present
+
+- name: Permit Jenkins jobs to use Docker
+  ansible.builtin.user:
+    name: jenkins
+    groups: docker
+    append: true
+  notify: Restart Jenkins
+
+- name: Enable and start Jenkins
+  ansible.builtin.service:
+    name: jenkins
+    enabled: true
+    state: started
+
+- name: Wait for the Jenkins web interface
+  ansible.builtin.uri:
+    url: http://127.0.0.1:8080/login
+    status_code: 200
+  register: jenkins_ready
+  retries: 30
+  delay: 10
+  until: jenkins_ready.status == 200
+
+- name: Download the CLI from the local Jenkins service
+  ansible.builtin.get_url:
+    url: http://127.0.0.1:8080/jnlpJars/jenkins-cli.jar
+    dest: /opt/jenkins-cli.jar
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Check whether the initial plugin set was installed
+  ansible.builtin.stat:
+    path: /var/lib/jenkins/.rmit-store-plugins-installed
+  register: jenkins_plugin_marker
+
+- name: Read the generated Jenkins initial administrator password
+  ansible.builtin.slurp:
+    src: /var/lib/jenkins/secrets/initialAdminPassword
+  register: jenkins_initial_password
+  no_log: true
+  when: not jenkins_plugin_marker.stat.exists
+
+- name: Install the required Jenkins plugins
+  ansible.builtin.command: >-
+    java -jar /opt/jenkins-cli.jar -s http://127.0.0.1:8080/
+    -auth admin:{{ jenkins_initial_password.content | b64decode | trim }}
+    install-plugin {{ jenkins_plugins | join(' ') }}
+  no_log: true
+  notify: Restart Jenkins
+  when: not jenkins_plugin_marker.stat.exists
+
+- name: Record the installed initial plugin set
+  ansible.builtin.file:
+    path: /var/lib/jenkins/.rmit-store-plugins-installed
+    state: touch
+    owner: jenkins
+    group: jenkins
+    mode: "0600"
+    modification_time: preserve
+    access_time: preserve
+  when: not jenkins_plugin_marker.stat.exists

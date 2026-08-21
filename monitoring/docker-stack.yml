@@ -1,0 +1,256 @@
+# RMIT University Vietnam
+# Course: COSC2767|COSC2805 Systems Deployment and Operations
+# Semester: 2026B
+# Assessment: Assignment 2
+# Author: YOUR TEAM
+# ID: YOUR STUDENT IDS
+# Created date: 21/08/2026
+# Last modified: 21/08/2026
+# Acknowledgement: RMIT Store repository documentation and official tool documentation; AI-assisted drafting with OpenAI Codex.
+
+version: "3.8"
+
+services:
+  prometheus:
+    image: "${PROMETHEUS_IMAGE:-prom/prometheus:v3.5.0}"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.enable-lifecycle
+    configs:
+      - source: prometheus_config
+        target: /etc/prometheus/prometheus.yml
+        mode: 0444
+      - source: prometheus_alerts
+        target: /etc/prometheus/rules/alerts.yml
+        mode: 0444
+    volumes:
+      - prometheus_data:/prometheus
+    networks:
+      - monitoring
+      - app
+    ports:
+      - target: 9090
+        published: ${PROMETHEUS_PORT:-9090}
+        protocol: tcp
+        mode: ingress
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9090/-/ready || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+          - node.labels.monitoring == ${MONITORING_NODE_LABEL:-true}
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 1G
+        reservations:
+          memory: 256M
+
+  alertmanager:
+    image: "${ALERTMANAGER_IMAGE:-prom/alertmanager:v0.28.1}"
+    entrypoint: ["/bin/sh", "/etc/alertmanager/render-config.sh"]
+    environment:
+      SMTP_SMARTHOST: "${SMTP_SMARTHOST}"
+      SMTP_FROM: "${SMTP_FROM}"
+      SMTP_AUTH_USERNAME: "${SMTP_AUTH_USERNAME}"
+      SMTP_AUTH_PASSWORD: "${SMTP_AUTH_PASSWORD}"
+      SMTP_REQUIRE_TLS: "${SMTP_REQUIRE_TLS:-true}"
+      ALERT_EMAIL_TO: "${ALERT_EMAIL_TO}"
+    configs:
+      - source: alertmanager_template
+        target: /etc/alertmanager/alertmanager.yml.tmpl
+        mode: 0444
+      - source: alertmanager_renderer
+        target: /etc/alertmanager/render-config.sh
+        mode: 0555
+    volumes:
+      - alertmanager_data:/alertmanager
+    networks:
+      - monitoring
+    ports:
+      - target: 9093
+        published: ${ALERTMANAGER_PORT:-9093}
+        protocol: tcp
+        mode: ingress
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9093/-/ready || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+          - node.labels.monitoring == ${MONITORING_NODE_LABEL:-true}
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+        reservations:
+          memory: 64M
+
+  grafana:
+    image: "${GRAFANA_IMAGE:-grafana/grafana:12.1.1}"
+    environment:
+      GF_SECURITY_ADMIN_USER: "${GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    configs:
+      - source: grafana_datasource
+        target: /etc/grafana/provisioning/datasources/prometheus.yml
+        mode: 0444
+      - source: grafana_dashboard_provider
+        target: /etc/grafana/provisioning/dashboards/default.yml
+        mode: 0444
+      - source: grafana_rmit_store_dashboard
+        target: /var/lib/grafana/dashboards/rmit-store-overview.json
+        mode: 0444
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - monitoring
+    ports:
+      - target: 3000
+        published: ${GRAFANA_PORT:-3000}
+        protocol: tcp
+        mode: ingress
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+          - node.labels.monitoring == ${MONITORING_NODE_LABEL:-true}
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+        reservations:
+          memory: 128M
+
+  node-exporter:
+    image: "${NODE_EXPORTER_IMAGE:-prom/node-exporter:v1.9.1}"
+    hostname: "{{.Node.Hostname}}"
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/rootfs
+      - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    networks:
+      - monitoring
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9100/-/healthy || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      mode: global
+      placement:
+        constraints:
+          - node.platform.os == linux
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+        reservations:
+          memory: 32M
+
+  cadvisor:
+    image: "${CADVISOR_IMAGE:-gcr.io/cadvisor/cadvisor:v0.52.1}"
+    hostname: "{{.Node.Hostname}}"
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=30s
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+    networks:
+      - monitoring
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      mode: global
+      placement:
+        constraints:
+          - node.platform.os == linux
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+        reservations:
+          memory: 64M
+
+networks:
+  monitoring:
+    driver: overlay
+    attachable: true
+  app:
+    external: true
+    name: "${APP_NETWORK_NAME}"
+
+volumes:
+  prometheus_data:
+    driver: local
+  alertmanager_data:
+    driver: local
+  grafana_data:
+    driver: local
+
+configs:
+  prometheus_config:
+    file: ./prometheus/prometheus.yml
+  prometheus_alerts:
+    file: ./prometheus/alerts.yml
+  alertmanager_template:
+    file: ./alertmanager/alertmanager.yml.tmpl
+  alertmanager_renderer:
+    file: ./alertmanager/render-config.sh
+  grafana_datasource:
+    file: ./grafana/provisioning/datasources/prometheus.yml
+  grafana_dashboard_provider:
+    file: ./grafana/provisioning/dashboards/default.yml
+  grafana_rmit_store_dashboard:
+    file: ./grafana/dashboards/rmit-store-overview.json
